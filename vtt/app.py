@@ -12,8 +12,8 @@ import sys
 import threading
 import time
 
-from .audio import AudioRecorder
-from . import login_item
+from .audio import AudioRecorder, MicrophoneStuck
+from . import login_item, restart
 from .config import load_config, save_config
 from .models import get_model_path, list_models, models_dir
 from .transcriber import Transcriber
@@ -102,6 +102,13 @@ class VTTApp(rumps.App):
         self._load_model()
         self._setup_hotkeys()
         self._check_accessibility()
+        if restart.last_restart_time() is not None:
+            print(">>> LiteType restarted itself after the microphone froze.")
+            rumps.notification(
+                "LiteType",
+                "Restarted after the microphone froze",
+                "Ready to dictate again."
+            )
 
     def _load_model(self):
         """Load the Whisper model."""
@@ -154,6 +161,32 @@ class VTTApp(rumps.App):
                 "Privacy & Security > Accessibility so LiteType can paste."
             )
 
+    def _notify_mic_stuck(self):
+        rumps.notification(
+            "LiteType",
+            "Microphone stopped responding",
+            "Quit LiteType and start it again to keep dictating."
+        )
+
+    def _recover_from_stuck_mic(self):
+        """The audio system froze (AudioRecorder.stuck). Only a new process
+        clears it, so restart LiteType in place -- unless it already did that
+        moments ago, in which case restarting isn't helping: ask the user."""
+        if restart.can_restart():
+            print(">>> Microphone froze; restarting LiteType...")
+            self._set_title("🔄")
+            self._update_status("Mic froze - restarting...")
+            try:
+                restart.restart_now()   # does not return on success
+            except Exception as e:
+                print(f"!!! LiteType: automatic restart failed: {e}")
+        else:
+            print("!!! LiteType: microphone froze again soon after an automatic "
+                  "restart; not restarting again.")
+        self._set_title("⚠️")
+        self._update_status("Mic stuck - restart LiteType")
+        self._notify_mic_stuck()
+
     def _play_sound(self, sound_name: str):
         """Play a system sound."""
         sound = NSSound.soundNamed_(sound_name)
@@ -174,9 +207,15 @@ class VTTApp(rumps.App):
 
         try:
             self._audio_recorder.start_recording()
+        except MicrophoneStuck as e:
+            print(f"Recording error: {e}")
+            self._is_recording = False
+            self._recover_from_stuck_mic()
         except Exception as e:
             msg = str(e)
             print(f"Recording error: {msg}")
+            self._is_recording = False
+            self._set_title("🎙️")
             self._update_status(f"Mic error")
 
             if "PortAudio" in msg or "PaErrorCode" in msg:
@@ -202,10 +241,19 @@ class VTTApp(rumps.App):
         def process():
             try:
                 print(">>> Stopping audio stream...")
+                # If the mic freezes here, whatever was captured is still
+                # transcribed and pasted below, then LiteType restarts.
                 audio = self._audio_recorder.stop_recording()
                 level = float(np.sqrt(np.mean(audio ** 2))) if audio.size else 0.0
 
-                if audio.size > 0 and level < SILENCE_RMS:
+                if audio.size > 0 and not np.any(audio):
+                    # Real mics always pick up some noise, so exact zeros
+                    # mean the mic connection has gone dead. Reset PortAudio
+                    # now so the next recording starts on a fresh one.
+                    print(">>> Mic delivered pure silence; resetting audio")
+                    self._audio_recorder.reset_audio_system()
+                    self._update_status("Mic was silent - try again")
+                elif audio.size > 0 and level < SILENCE_RMS:
                     print(f">>> Too quiet to transcribe (rms {level:.4f})")
                     self._update_status("No speech detected")
                 elif audio.size > 0:
@@ -253,10 +301,13 @@ class VTTApp(rumps.App):
 
             finally:
                 self._is_processing = False
-                self._set_title("🎙️")
-                time.sleep(2)
-                if not self._is_recording and not self._is_processing:
-                    self._update_status(f"Ready - Hold {self._trigger}")
+                if self._audio_recorder.stuck:
+                    self._recover_from_stuck_mic()
+                else:
+                    self._set_title("🎙️")
+                    time.sleep(2)
+                    if not self._is_recording and not self._is_processing:
+                        self._update_status(f"Ready - Hold {self._trigger}")
 
         thread = threading.Thread(target=process, daemon=True)
         thread.start()

@@ -1,10 +1,13 @@
 """Tests for microphone capture and recovery logic in vtt.audio.AudioRecorder."""
 
+import threading
+import time
+
 import numpy as np
 import pytest
 from unittest.mock import MagicMock, patch
 
-from vtt.audio import AudioRecorder
+from vtt.audio import AudioRecorder, MicrophoneStuck
 
 
 # ---------------------------------------------------------------------------
@@ -187,3 +190,113 @@ class TestMicrophoneSelection:
         with patch('vtt.audio.sd.query_devices', return_value=DEVICES):
             names = AudioRecorder.list_input_devices()
         assert names == ["Will's Earbuds", 'RODE Podcaster v2', 'MacBook Pro Microphone']
+
+
+# ---------------------------------------------------------------------------
+# A microphone that never stops: PortAudio's stop can deadlock with the OS
+# audio thread when the device has gone dead. LiteType must not hang with it.
+# ---------------------------------------------------------------------------
+
+class HangingStream:
+    """Stands in for a stream whose stop() never returns (until released)."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.stop_called = threading.Event()
+        self.closed = False
+
+    def stop(self):
+        self.stop_called.set()
+        self.release.wait()
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def hanging_recorder():
+    recorder = AudioRecorder()
+    recorder.STOP_TIMEOUT = 0.2
+    stream = HangingStream()
+    recorder._stream = stream
+    recorder._recording = True
+    yield recorder, stream
+    stream.release.set()  # let the abandoned helper thread finish
+
+
+class TestStopNeverHangs:
+    def test_stop_returns_captured_audio_when_stream_hangs(self, hanging_recorder):
+        recorder, stream = hanging_recorder
+        recorder._audio_buffer.append(np.full((1600, 1), 0.1, dtype=np.float32))
+
+        started = time.monotonic()
+        audio = recorder.stop_recording()
+
+        assert time.monotonic() - started < 2
+        assert stream.stop_called.is_set()
+        assert len(audio) == 1600          # what was said is not lost
+        assert recorder.stuck
+        assert recorder._stream is None
+
+    def test_start_after_hang_refuses_without_touching_portaudio(self, hanging_recorder):
+        recorder, _ = hanging_recorder
+        recorder.stop_recording()
+        with patch('vtt.audio.sd.InputStream') as mock_input_stream, \
+             patch('vtt.audio.sd._terminate') as mock_terminate:
+            with pytest.raises(MicrophoneStuck):
+                recorder.start_recording()
+        mock_input_stream.assert_not_called()
+        mock_terminate.assert_not_called()
+
+    def test_hang_closing_a_leftover_stream_on_start_is_reported(self, hanging_recorder):
+        recorder, _ = hanging_recorder
+        with patch('vtt.audio.sd.InputStream') as mock_input_stream:
+            with pytest.raises(MicrophoneStuck):
+                recorder.start_recording()
+        mock_input_stream.assert_not_called()
+
+    def test_healthy_stop_is_not_marked_stuck(self):
+        recorder = AudioRecorder()
+        stream = MagicMock()
+        recorder._stream = stream
+        recorder.stop_recording()
+        stream.stop.assert_called_once()
+        stream.close.assert_called_once()
+        assert not recorder.stuck
+
+    def test_stop_error_is_not_mistaken_for_a_hang(self):
+        recorder = AudioRecorder()
+        stream = MagicMock()
+        stream.stop.side_effect = RuntimeError("PaErrorCode -9988")
+        recorder._stream = stream
+        recorder.stop_recording()
+        assert not recorder.stuck
+
+
+class TestResetAudioSystem:
+    def test_reset_reinitialises_portaudio(self):
+        recorder = AudioRecorder()
+        with patch('vtt.audio.sd._terminate') as mock_terminate, \
+             patch('vtt.audio.sd._initialize') as mock_initialize:
+            recorder.reset_audio_system()
+        mock_terminate.assert_called_once()
+        mock_initialize.assert_called_once()
+
+    def test_reset_skipped_once_stuck(self):
+        recorder = AudioRecorder()
+        recorder.stuck = True
+        with patch('vtt.audio.sd._terminate') as mock_terminate:
+            recorder.reset_audio_system()
+        mock_terminate.assert_not_called()
+
+    def test_reset_that_hangs_marks_stuck(self):
+        recorder = AudioRecorder()
+        recorder.STOP_TIMEOUT = 0.2
+        release = threading.Event()
+        try:
+            with patch('vtt.audio.sd._terminate', side_effect=lambda: release.wait()), \
+                 patch('vtt.audio.sd._initialize'):
+                recorder.reset_audio_system()
+            assert recorder.stuck
+        finally:
+            release.set()
